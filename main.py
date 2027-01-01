@@ -111,24 +111,54 @@ class GitHubTracker(Star):
                 self.tracking_tasks[unified_id][tid] = task_info
                 logger.debug(f"load_persistent_tasks: 加载任务 {tid} 模式: {task_info['mode']} for 会话 {unified_id}")
 
-    async def send_notification(self, unified_msg_origin: str, text: str, is_error: bool = False):
+    async def send_notification(self, unified_msg_origin: str, text: str, is_error: bool = False) -> bool:
         """
         发送纯文本消息，并附加通知前缀，同时记录 debug 日志
-        
+
         Args:
             unified_msg_origin: 消息目标
             text: 消息内容
             is_error: 是否是错误消息，如果是且配置了hide_errors=True，则只记录日志不发送消息
+
+        Returns:
+            是否实际发送了消息（hide_errors 吞掉错误消息时返回 False）
         """
         # 如果是错误消息且配置为隐藏错误，则只记录日志
         if is_error and self.hide_errors:
             logger.debug(f"隐藏错误消息 [{unified_msg_origin}]: {text}")
-            return
-            
+            return False
+
         full_text = f"{self.notify_prefix} {text}"
         logger.debug(f"send_notification to [{unified_msg_origin}]: {full_text}")
         chain = MessageChain().message(full_text)
         await self.context.send_message(unified_msg_origin, chain)
+        return True
+
+    async def notify_polling_error(self, unified_msg_origin: str, task_info: dict, text: str):
+        """
+        轮询失败时的错误通知入口（repo/author/person 三种模式共用）
+
+        通知语义是"状态迁移事件"而非每个轮询周期的副作用：
+        仅当该任务的上一次错误通知真正发送出去后，才进入"已通知"状态；
+        同一任务连续失败期间静默（仅记录日志），避免每个轮询周期都往
+        会话里重复发送错误消息导致刷屏。
+
+        hide_errors=True 时错误消息不会发送，也不会进入"已通知"状态，
+        因此恢复通知同样不会出现，两种配置下的行为保持自洽。
+        """
+        if task_info.get("error_notified"):
+            logger.warning(f"轮询持续失败中，跳过重复错误通知: {text}")
+            return
+        sent = await self.send_notification(unified_msg_origin, text, is_error=True)
+        task_info["error_notified"] = sent
+
+    async def notify_polling_recovered(self, unified_msg_origin: str, task_info: dict, label: str):
+        """
+        轮询恢复时的恢复通知入口（仅在先前实际发出过错误通知时发送）
+        """
+        if task_info.get("error_notified"):
+            task_info["error_notified"] = False
+            await self.send_notification(unified_msg_origin, f"{label} 事件获取已恢复正常")
 
     def add_tracking_task(self, unified_msg_origin: str, task_info: dict):
         """添加新的追踪任务到会话的任务字典中，并记录日志"""
@@ -306,10 +336,12 @@ class GitHubTracker(Star):
                     success, result = await self.request_github_api(session, url)
                     
                     if not success:
-                        # 请求失败，发送错误通知（如果配置允许）
+                        # 请求失败：连续失败期间只通知一次，恢复前静默（防刷屏）
                         logger.error(f"repo_polling: {owner}/{repo} 请求失败: {result}")
-                        await self.send_notification(unified_msg_origin, f"[{owner}/{repo}] 获取事件失败: {result}", is_error=True)
+                        await self.notify_polling_error(unified_msg_origin, task_info,
+                            f"[{owner}/{repo}] 获取事件失败: {result}")
                     else:
+                        await self.notify_polling_recovered(unified_msg_origin, task_info, f"[{owner}/{repo}]")
                         # 请求成功，处理事件
                         events = result
                         logger.debug(f"repo_polling: {owner}/{repo} 返回事件数: {len(events)}")
@@ -342,7 +374,8 @@ class GitHubTracker(Star):
                             self.save_tracking_tasks()
                 except Exception as e:
                     logger.exception(f"repo_polling: {owner}/{repo} 轮询异常")
-                    await self.send_notification(unified_msg_origin, f"[{owner}/{repo}] 轮询时出错：{str(e)}", is_error=True)
+                    await self.notify_polling_error(unified_msg_origin, task_info,
+                        f"[{owner}/{repo}] 轮询时出错：{str(e)}")
                 await asyncio.sleep(self.poll_interval)
 
     async def author_polling(self, unified_msg_origin: str, task_info: dict):
@@ -359,10 +392,12 @@ class GitHubTracker(Star):
                     success, result = await self.request_github_api(session, url)
                     
                     if not success:
-                        # 请求失败，发送错误通知（如果配置允许）
+                        # 请求失败：连续失败期间只通知一次，恢复前静默（防刷屏）
                         logger.error(f"author_polling: 用户 {username} 请求失败: {result}")
-                        await self.send_notification(unified_msg_origin, f"[{username}] 获取公开事件失败: {result}", is_error=True)
+                        await self.notify_polling_error(unified_msg_origin, task_info,
+                            f"[{username}] 获取公开事件失败: {result}")
                     else:
+                        await self.notify_polling_recovered(unified_msg_origin, task_info, f"[{username}]")
                         # 请求成功，处理事件
                         events = result
                         logger.debug(f"author_polling: 用户 {username} 返回事件数: {len(events)}")
@@ -395,12 +430,16 @@ class GitHubTracker(Star):
                             self.save_tracking_tasks()
                 except Exception as e:
                     logger.exception(f"author_polling: 用户 {username} 轮询异常")
-                    await self.send_notification(unified_msg_origin, f"[{username}] 轮询时出错：{str(e)}", is_error=True)
+                    await self.notify_polling_error(unified_msg_origin, task_info,
+                        f"[{username}] 轮询时出错：{str(e)}")
                 await asyncio.sleep(self.poll_interval)
 
     async def person_polling(self, unified_msg_origin: str, task_info: dict):
         """
         后台轮询指定用户的所有公开事件，不做类型过滤，尽可能显示事件的关键信息
+
+        与 repo/author 轮询一致，统一通过 request_github_api 处理认证、
+        速率限制与错误分类，保证 github_token 配置对该模式同样生效。
         """
         username = task_info["data"]["username"]
         url = f"{self.github_api_base_url}/users/{username}/events/public"
@@ -409,42 +448,47 @@ class GitHubTracker(Star):
         async with aiohttp.ClientSession() as session:
             while True:
                 try:
-                    async with session.get(url) as resp:
-                        logger.debug(f"person_polling: 用户 {username} 状态码: {resp.status}")
-                        if resp.status != 200:
-                            await self.send_notification(unified_msg_origin, f"[{username}] 获取公开事件失败，状态码：{resp.status}")
-                        else:
-                            events = await resp.json()
-                            logger.debug(f"person_polling: 用户 {username} 返回事件数: {len(events)}")
-                            new_events = []
-                            for event_item in events:
-                                try:
-                                    event_id = int(event_item.get("id"))
-                                except (ValueError, TypeError):
-                                    continue
-                                if task_info["last_event_id"] is None:
-                                    task_info["last_event_id"] = event_id
-                                    logger.debug(f"person_polling: 初始化 last_event_id 为 {event_id}")
-                                    break
-                                if event_id > task_info["last_event_id"]:
-                                    new_events.append((event_id, event_item))
-                            if new_events:
-                                new_events.sort(key=lambda x: x[0])
-                                for event_id, event_item in new_events:
-                                    evt_type = event_item.get("type", "UnknownEvent")
-                                    repo_name = event_item.get("repo", {}).get("name", "")
-                                    payload = event_item.get("payload", {})
-                                    action = payload.get("action", "")
-                                    detail = action if action else str(payload)[:100]
-                                    msg = f"[{username}] {evt_type} 在 {repo_name}：{detail}"
-                                    logger.debug(f"person_polling: 检测到新事件: {msg}")
-                                    await self.send_notification(unified_msg_origin, msg)
-                                task_info["last_event_id"] = max(eid for eid, _ in new_events)
-                                logger.debug(f"person_polling: 更新 last_event_id 为 {task_info['last_event_id']}")
-                                self.save_tracking_tasks()
+                    success, result = await self.request_github_api(session, url)
+
+                    if not success:
+                        # 请求失败：连续失败期间只通知一次，恢复前静默（防刷屏）
+                        logger.error(f"person_polling: 用户 {username} 请求失败: {result}")
+                        await self.notify_polling_error(unified_msg_origin, task_info,
+                            f"[{username}] 获取公开事件失败: {result}")
+                    else:
+                        await self.notify_polling_recovered(unified_msg_origin, task_info, f"[{username}]")
+                        events = result
+                        logger.debug(f"person_polling: 用户 {username} 返回事件数: {len(events)}")
+                        new_events = []
+                        for event_item in events:
+                            try:
+                                event_id = int(event_item.get("id"))
+                            except (ValueError, TypeError):
+                                continue
+                            if task_info["last_event_id"] is None:
+                                task_info["last_event_id"] = event_id
+                                logger.debug(f"person_polling: 初始化 last_event_id 为 {event_id}")
+                                break
+                            if event_id > task_info["last_event_id"]:
+                                new_events.append((event_id, event_item))
+                        if new_events:
+                            new_events.sort(key=lambda x: x[0])
+                            for event_id, event_item in new_events:
+                                evt_type = event_item.get("type", "UnknownEvent")
+                                repo_name = event_item.get("repo", {}).get("name", "")
+                                payload = event_item.get("payload", {})
+                                action = payload.get("action", "")
+                                detail = action if action else str(payload)[:100]
+                                msg = f"[{username}] {evt_type} 在 {repo_name}：{detail}"
+                                logger.debug(f"person_polling: 检测到新事件: {msg}")
+                                await self.send_notification(unified_msg_origin, msg)
+                            task_info["last_event_id"] = max(eid for eid, _ in new_events)
+                            logger.debug(f"person_polling: 更新 last_event_id 为 {task_info['last_event_id']}")
+                            self.save_tracking_tasks()
                 except Exception as e:
                     logger.exception(f"person_polling: 用户 {username} 轮询异常")
-                    await self.send_notification(unified_msg_origin, f"[{username}] 轮询时出错：{str(e)}")
+                    await self.notify_polling_error(unified_msg_origin, task_info,
+                        f"[{username}] 轮询时出错：{str(e)}")
                 await asyncio.sleep(self.poll_interval)
 
     # ----------------------- OpenGraph 预览功能 -----------------------
@@ -704,7 +748,8 @@ class GitHubTracker(Star):
                     error_msg = "请求的资源不存在（404），可能是私有仓库或用户拼写错误"
                     logger.error(f"{url}: {error_msg}")
                     return False, error_msg
-                else:                    try:
+                else:
+                    try:
                         error_data = await resp.json()
                         error_msg = f"API请求失败，状态码: {resp.status}, 错误: {error_data.get('message', '未知错误')}"
                     except:
